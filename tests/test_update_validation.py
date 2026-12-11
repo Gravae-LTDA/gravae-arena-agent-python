@@ -15,7 +15,7 @@ class UpdateValidation(unittest.TestCase):
         cls.validate = staticmethod(scope['_validate_update_content'])
 
     def test_all_fallback_modules_also_work_with_the_installed_old_updater(self):
-        for filename in ('gravae_agent.py', 'phoenix_daemon.py', 'hands_up_module.py'):
+        for filename in ('gravae_agent.py', 'phoenix_daemon.py', 'hands_up_module.py', 'crop_mode.py'):
             content = (ROOT / filename).read_bytes()
             self.assertTrue(content.startswith(b'#'), filename)
             self.validate(filename, content)
