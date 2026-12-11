@@ -2,6 +2,23 @@
 
 Agent de monitoramento e controle para Raspberry Pi nas arenas Gravae/Replayme.
 
+### CropMode (agent 4.3.0)
+
+Gravação automática da quadra quando a botoeira falha (detector de pessoas a cada 5 min, 05h–00h).
+O código (`crop_mode.py`) vem com o agente, mas **atualizar para a 4.3.0 não instala nem liga nada**:
+venv, modelo e o serviço `gravae-crop-mode` só aparecem quando alguém ativa o CropMode pelo Ops.
+
+| Rota | Descrição |
+|------|-----------|
+| `GET /crop-mode/status` | Estado da Pi (instalado, serviço, NTP, disco, ativação aplicada, câmeras) |
+| `GET /crop-mode/install-status` | Progresso da instalação em segundo plano |
+| `POST /crop-mode/model` | Pedaço do modelo ONNX (corpo binário ≤ 4 MiB, header `X-Crop-Mode-Offset`); sha256 fixado em `crop_mode.py` |
+| `POST /crop-mode/install` | Dispara a instalação (venv numpy + onnxruntime, teste do modelo, unit systemd) e responde na hora |
+| `POST /crop-mode/apply` | Estado desejado completo e versionado (contrato em `docs/crop-mode.md` do gravae-OPS) |
+
+Erros no formato do instalador DIRECT: `{"errorCode": "...", "detail": "..."}`. Só Raspberry OS 64 bits
+(aarch64); 32 bits responde `CROP_MODE_UNSUPPORTED_PLATFORM`.
+
 ### Ultra Watch 2.0 (agent 4.2.0)
 
 - `POST /observation/enable` aceita `mode` (`semana` ou `fixo`). Sem `until` o modo roda até ser desligado. `/observation/status` informa `mode`, `obsVersion` e `supportsJournal`.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Gravae Arena Agent v4.0.10
+Gravae Arena Agent v4.3.0
 Runs on Raspberry Pi to provide system monitoring, Shinobi setup,
 Cloudflare tunnel control, terminal access, and self-update capabilities.
 """
@@ -32,7 +32,7 @@ from urllib.parse import urlparse, parse_qs
 import urllib.request
 
 PORT = 8888
-VERSION = "4.2.3"
+VERSION = "4.3.0"
 
 # PM2: sempre usar o home canonico do root. Rodar pm2 sem PM2_HOME (ou via `sudo pm2`
 # com HOME diferente) spawna God daemon duplicado (Bug6). Pinar root + este home.
@@ -1230,6 +1230,8 @@ def _perform_update_direct():
             # isto, uma Pi que caia no fallback (git pull falho) fica com o
             # agente novo e o modulo velho/ausente.
             ("hands_up_module.py", f"{GITHUB_RAW_URL}/hands_up_module.py"),
+            # CropMode (4.3.0+): so o codigo; instalar/ligar e decisao do OPS.
+            ("crop_mode.py", f"{GITHUB_RAW_URL}/crop_mode.py"),
         ]
 
         update_status = {"status": "downloading", "progress": 20, "message": "Baixando do GitHub...", "error": None}
@@ -5028,6 +5030,64 @@ def discover_cameras():
     print(f"[CameraDiscovery] Total found: {len(results)} cameras")
     return {"success": True, "cameras": results}
 
+# === CropMode (gravacao por falha da botoeira) ===
+# O modulo vem junto com o agente desde a 4.3.0, mas so age quando o OPS manda:
+# atualizar o agente nao instala venv nem liga servico. Import tardio para um
+# crop_mode.py ausente/quebrado nunca derrubar o agente.
+CROP_MODE_STATUS_BY_CODE = {
+    'INVALID_CROP_MODE_REQUEST': 400,
+    'CROP_MODE_UNSUPPORTED_PLATFORM': 422,
+    'CROP_MODE_NOT_INSTALLED': 409,
+    'CROP_MODE_MODEL_MISSING': 409,
+    'CROP_MODE_MODEL_OFFSET': 409,
+    'CROP_MODE_MODEL_CHECKSUM': 422,
+}
+
+
+def _crop_mode():
+    import crop_mode
+    return crop_mode
+
+
+def handle_crop_mode(path, data=None, raw=None, headers=None):
+    """Rotas /crop-mode/*. Devolve (payload, status_http). Erros no formato do
+    instalador DIRECT: {"errorCode": "...", "detail": "..."}."""
+    try:
+        module = _crop_mode()
+    except Exception as e:
+        return {"errorCode": "CROP_MODE_UNAVAILABLE", "detail": f"{type(e).__name__}"}, 503
+    try:
+        if path == '/crop-mode/status':
+            return module.status(VERSION), 200
+        if path == '/crop-mode/install-status':
+            return {"supported": module.platform_supported(), "installed": module.installed(),
+                    "codeCurrent": module.installed() and module.code_current(),
+                    "modelPresent": module.model_present(), "service": module.service_state(),
+                    "cropModeVersion": module.CROP_MODE_VERSION, "install": module.install_status()}, 200
+        if path == '/crop-mode/apply':
+            payload = dict(data or {})
+            payload.pop('op', None)
+            # Servidor HTTP do agente e de uma thread so: espera curta pelo daemon.
+            return module.apply(payload, VERSION, wait_seconds=6), 200
+        if path == '/crop-mode/install':
+            return module.start_install(), 200
+        if path == '/crop-mode/model':
+            try:
+                offset = int((headers or {}).get('X-Crop-Mode-Offset', ''))
+            except ValueError:
+                offset = -1
+            return module.receive_model(offset, raw or b''), 200
+    except ValueError as e:
+        code = getattr(e, 'code', None) or str(e)
+        if not re.fullmatch(r'[A-Z_]{1,80}', code):
+            code = 'INVALID_CROP_MODE_REQUEST'
+        return {"errorCode": code, "detail": getattr(e, 'detail', None)}, CROP_MODE_STATUS_BY_CODE.get(code, 409)
+    except Exception as e:
+        log.warning("crop-mode falhou", extra={"path": path, "error": type(e).__name__})
+        return {"errorCode": "INSTALL_FAILED", "detail": type(e).__name__}, 500
+    return {"errorCode": "NOT_FOUND"}, 404
+
+
 # === HTTP Handler ===
 class AgentHandler(BaseHTTPRequestHandler):
     def _send_json(self, data, status=200):
@@ -5049,6 +5109,17 @@ class AgentHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         length = int(self.headers.get('Content-Length', 0))
+
+        # Modelo do CropMode: corpo binario, nao passa pelo decode JSON abaixo.
+        if path == '/crop-mode/model':
+            if length <= 0 or length > 4 * 1024 * 1024:
+                self._send_json({"errorCode": "INVALID_CROP_MODE_REQUEST", "detail": "pedaco de 1 B a 4 MiB"}, 400)
+                return
+            raw = self.rfile.read(length)
+            log.info(f"POST {path}", extra={"content_length": length})
+            payload, status = handle_crop_mode(path, raw=raw, headers=self.headers)
+            self._send_json(payload, status)
+            return
         body = self.rfile.read(length).decode() if length else '{}'
         try:
             data = json.loads(body)
@@ -5082,6 +5153,11 @@ class AgentHandler(BaseHTTPRequestHandler):
             if path == '/hands-up/stop':
                 self._send_json(hands_up_module.para())
                 return
+
+        if path in ('/crop-mode/apply', '/crop-mode/install'):
+            payload, status = handle_crop_mode(path, data=data)
+            self._send_json(payload, status)
+            return
 
         if path == '/observation/enable':
             secret = data.get('secret')
@@ -5500,6 +5576,11 @@ class AgentHandler(BaseHTTPRequestHandler):
         if path == '/direct/status':
             from device_readiness import public_direct_status
             self._send_json(public_direct_status())
+            return
+
+        if path in ('/crop-mode/status', '/crop-mode/install-status'):
+            payload, status = handle_crop_mode(path)
+            self._send_json(payload, status)
             return
 
         if path == '/hands-up/status':
@@ -6484,10 +6565,22 @@ def run_startup_repairs():
 
 
 
+def _sync_crop_mode_code():
+    try:
+        if _crop_mode().sync_installed_code():
+            log.info("CropMode: daemon atualizado para o codigo desta versao do agente")
+    except Exception as e:
+        log.warning("CropMode sync falhou (nao fatal)", extra={"error": type(e).__name__})
+
+
 def main():
     log.info(f"Gravae Agent v{VERSION} starting", extra={"port": PORT})
 
     run_startup_repairs()
+
+    # CropMode ja instalado: alinha o daemon ao crop_mode.py desta versao do
+    # agente. Pi que nunca ativou o CropMode: no-op (nada e instalado aqui).
+    threading.Thread(target=_sync_crop_mode_code, daemon=True).start()
 
     server = HTTPServer(('0.0.0.0', PORT), AgentHandler)
     log.info(f"HTTP server listening on 0.0.0.0:{PORT}")
