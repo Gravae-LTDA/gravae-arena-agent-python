@@ -82,8 +82,8 @@ def _parse_challenges(headers):
 
 
 class CameraHttp:
-    """Cliente HTTP mínimo para câmeras. Guarda o desafio Digest e reaproveita
-    o nonce (nc crescente). Depois de um 401 autenticado, fica 'morto'."""
+    """Cliente HTTP mínimo para câmeras. Desafio Digest novo a cada pedido.
+    Depois de um 401 autenticado, fica 'morto' (sem nova tentativa de senha)."""
 
     def __init__(self, host, user, password, port=80, timeout=DEFAULT_TIMEOUT):
         self.host = host
@@ -171,19 +171,18 @@ class CameraHttp:
         headers = {'User-Agent': 'gravae-agent', 'Connection': 'close'}
         if content_type:
             headers['Content-Type'] = content_type
-        sent_auth = False
-        if auth and self._scheme:
-            headers['Authorization'] = self._auth_header(method, uri)
-            sent_auth = True
-        resp, data = self._send(method, uri, body, headers)
+        # Nunca reaproveita nonce: Intelbras/Dahua aceitam cada nonce uma vez
+        # só, e um nonce velho volta 401 (que a câmera pode contar como senha
+        # errada). Cada pedido: desafio novo sem senha → um envio com senha.
+        if auth and body is not None:
+            # Desafio por GET sem corpo: câmera que recusa (401) sem ler o corpo
+            # de um PUT derruba a conexão no meio do envio.
+            resp, data = self._send('GET', uri, None, {k: v for k, v in headers.items() if k != 'Content-Type'})
+            if resp.status != 401:
+                resp, data = self._send(method, uri, body, headers)
+        else:
+            resp, data = self._send(method, uri, body, headers)
         if resp.status == 401 and auth:
-            stale = False
-            if sent_auth:
-                ch = _parse_challenges(resp.headers.get_all('WWW-Authenticate') or [])
-                stale = any(c[0] == 'digest' and str(c[1].get('stale', '')).lower() == 'true' for c in ch)
-                if not stale:
-                    self.dead = True
-                    raise CameraError('CAMERA_AUTH_FAILED')
             if not self._take_challenge(resp):
                 raise CameraError('CAMERA_AUTH_UNSUPPORTED')
             headers['Authorization'] = self._auth_header(method, uri)
