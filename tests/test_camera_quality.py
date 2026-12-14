@@ -172,7 +172,7 @@ class CameraQualityTest(unittest.TestCase):
         srv = self.start(fake)
         r = cq.apply_quality(monitor(), 'MAX', brand='hikvision', http_port=srv.server_port)
         self.assertEqual((r['applied']['width'], r['applied']['height'], r['applied']['fps']), (2688, 1520, 30))
-        self.assertEqual((r['applied']['codec'], r['applied']['control'], r['applied']['bitrateKbps'], r['applied']['gop']), ('H.264', 'CBR', 4096, 60))
+        self.assertEqual((r['applied']['codec'], r['applied']['control'], r['applied']['bitrateKbps'], r['applied']['gop']), ('H.264', 'CBR', 6144, 60))
         self.assertFalse(r['applied']['smartCodec'])
         self.assertTrue(r['changed'])
         self.assertIn('xmlns="http://www.hikvision.com/ver20/XMLSchema"', fake.channel)
@@ -241,6 +241,10 @@ class CameraQualityTest(unittest.TestCase):
             cq.apply_quality(monitor(), 'ULTRA', brand='hikvision')
         self.assertEqual(ctx.exception.code, 'INVALID_QUALITY')
 
+    def test_bitrate_grows_with_resolution(self):
+        self.assertEqual([cq.bitrate_for('MAX', r) for r in [(1920, 1080), (2688, 1520), (3840, 2160)]], [4096, 6144, 8192])
+        self.assertEqual(cq.bitrate_for('HD', (1280, 720)), 2048)
+
     def test_dahua_named_resolutions(self):
         kv = cq.parse_kv('caps.MainFormat[0].Video.ResolutionTypes=4M,1080P,1_3M(1280x960),720P\n')
         self.assertEqual(cq.dahua_resolutions(kv)[0], (2560, 1440))
@@ -252,7 +256,7 @@ class CameraQualityRoutesTest(unittest.TestCase):
         self.agent = gravae_agent
 
     def test_version_and_update_list(self):
-        self.assertEqual(self.agent.VERSION, '4.4.0')
+        self.assertEqual(self.agent.VERSION, '4.4.1')
         source = open(self.agent.__file__).read()
         self.assertIn('("camera_quality.py", f"{GITHUB_RAW_URL}/camera_quality.py")', source)
 
