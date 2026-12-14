@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Gravae Arena Agent v4.3.0
+Gravae Arena Agent v4.4.0
 Runs on Raspberry Pi to provide system monitoring, Shinobi setup,
 Cloudflare tunnel control, terminal access, and self-update capabilities.
 """
@@ -32,7 +32,7 @@ from urllib.parse import urlparse, parse_qs
 import urllib.request
 
 PORT = 8888
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 
 # PM2: sempre usar o home canonico do root. Rodar pm2 sem PM2_HOME (ou via `sudo pm2`
 # com HOME diferente) spawna God daemon duplicado (Bug6). Pinar root + este home.
@@ -1232,6 +1232,8 @@ def _perform_update_direct():
             ("hands_up_module.py", f"{GITHUB_RAW_URL}/hands_up_module.py"),
             # CropMode (4.3.0+): so o codigo; instalar/ligar e decisao do OPS.
             ("crop_mode.py", f"{GITHUB_RAW_URL}/crop_mode.py"),
+            # Qualidade da câmera (4.4.0+): OPS escolhe o perfil, agente aplica.
+            ("camera_quality.py", f"{GITHUB_RAW_URL}/camera_quality.py"),
         ]
 
         update_status = {"status": "downloading", "progress": 20, "message": "Baixando do GitHub...", "error": None}
@@ -5088,6 +5090,78 @@ def handle_crop_mode(path, data=None, raw=None, headers=None):
     return {"errorCode": "NOT_FOUND"}, 404
 
 
+# === Qualidade da câmera (4.4.0+) ===
+# O OPS escolhe o perfil (MAX/FHD/HD) por câmera; o agente aplica na própria
+# câmera (ISAPI Hikvision / CGI Intelbras-Dahua) com o IP e login do monitor
+# do Shinobi. Import tardio: módulo ausente/quebrado não derruba o agente.
+CAMERA_QUALITY_STATUS_BY_CODE = {
+    'INVALID_QUALITY': 400,
+    'INVALID_CAMERA_REQUEST': 400,
+    'MONITOR_NOT_FOUND': 404,
+    'CAMERA_HOST_MISSING': 409,
+    'CAMERA_NO_CREDENTIALS': 409,
+    'CAMERA_BRAND_UNKNOWN': 422,
+    'CAMERA_BRAND_UNSUPPORTED': 422,
+    'CAMERA_CAPS_UNKNOWN': 422,
+    'CAMERA_AUTH_UNSUPPORTED': 422,
+    'CAMERA_AUTH_FAILED': 401,
+    'CAMERA_REJECTED': 409,
+    'CAMERA_UNREACHABLE': 504,
+}
+
+
+def _camera_quality():
+    import camera_quality
+    return camera_quality
+
+
+def handle_camera_quality(path, data=None, query=None):
+    """Rotas /camera/*. Devolve (payload, status_http); erro = {"errorCode","detail"}."""
+    data = data or {}
+    query = query or {}
+    try:
+        module = _camera_quality()
+    except Exception as e:
+        return {"errorCode": "CAMERA_QUALITY_UNAVAILABLE", "detail": type(e).__name__}, 503
+    mid = data.get('mid') if path == '/camera/quality' else (query.get('mid') or [None])[0]
+    gk = data.get('groupKey') if path == '/camera/quality' else (query.get('groupKey') or [None])[0]
+    if not isinstance(mid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', mid):
+        return {"errorCode": "INVALID_CAMERA_REQUEST", "detail": "mid"}, 400
+    try:
+        port_raw = data.get('httpPort') if path == '/camera/quality' else (query.get('httpPort') or [None])[0]
+        http_port = int(port_raw) if port_raw not in (None, '') else 80
+        if not 1 <= http_port <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {"errorCode": "INVALID_CAMERA_REQUEST", "detail": "httpPort"}, 400
+    try:
+        current = shinobi_monitor_get(mid, group_key=gk)
+        if not current.get('success'):
+            return {"errorCode": "MONITOR_NOT_FOUND"}, 404
+        monitor = current['monitor']
+        if path == '/camera/info':
+            brand = (query.get('brand') or [None])[0]
+            return module.camera_info(monitor, brand=brand, http_port=http_port), 200
+        if path == '/camera/quality':
+            result = module.apply_quality(monitor, data.get('quality'), brand=data.get('brand'),
+                                          http_port=http_port, allow_reboot=data.get('allowReboot', True) is not False)
+            # Resolução nova no meio do stream deixa o ffmpeg/HLS esquisito:
+            # reinicia só este monitor. Se a câmera reiniciou, o Shinobi
+            # reconecta sozinho quando ela volta.
+            if result.get('changed') and not result.get('rebooted') and data.get('restartMonitor', True) is not False:
+                restart = shinobi_monitor_restart(mid, group_key=gk)
+                result['monitorRestart'] = {k: restart.get(k) for k in ('success', 'errorCode', 'accepted')}
+            return result, 200
+    except Exception as e:
+        code = getattr(e, 'code', None)
+        if isinstance(code, str) and re.fullmatch(r'[A-Z_]{1,80}', code):
+            detail = getattr(e, 'detail', None)
+            return {"errorCode": code, "detail": str(detail)[:200] if detail else None}, CAMERA_QUALITY_STATUS_BY_CODE.get(code, 409)
+        log.warning("camera-quality falhou", extra={"path": path, "error": type(e).__name__})
+        return {"errorCode": "CAMERA_QUALITY_FAILED", "detail": type(e).__name__}, 500
+    return {"errorCode": "NOT_FOUND"}, 404
+
+
 # === HTTP Handler ===
 class AgentHandler(BaseHTTPRequestHandler):
     def _send_json(self, data, status=200):
@@ -5153,6 +5227,11 @@ class AgentHandler(BaseHTTPRequestHandler):
             if path == '/hands-up/stop':
                 self._send_json(hands_up_module.para())
                 return
+
+        if path == '/camera/quality':
+            payload, status = handle_camera_quality(path, data=data)
+            self._send_json(payload, status)
+            return
 
         if path in ('/crop-mode/apply', '/crop-mode/install'):
             payload, status = handle_crop_mode(path, data=data)
@@ -5576,6 +5655,11 @@ class AgentHandler(BaseHTTPRequestHandler):
         if path == '/direct/status':
             from device_readiness import public_direct_status
             self._send_json(public_direct_status())
+            return
+
+        if path == '/camera/info':
+            payload, status = handle_camera_quality(path, query=query)
+            self._send_json(payload, status)
             return
 
         if path in ('/crop-mode/status', '/crop-mode/install-status'):

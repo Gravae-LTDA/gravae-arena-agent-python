@@ -42,6 +42,7 @@ cp gravae_agent.py $INSTALL_DIR/
 cp phoenix_daemon.py $INSTALL_DIR/
 cp hands_up_module.py $INSTALL_DIR/
 cp crop_mode.py $INSTALL_DIR/
+cp camera_quality.py $INSTALL_DIR/
 chmod +x $INSTALL_DIR/gravae_agent.py
 chmod +x $INSTALL_DIR/phoenix_daemon.py
 

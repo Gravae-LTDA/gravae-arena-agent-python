@@ -2,6 +2,31 @@
 
 Agent de monitoramento e controle para Raspberry Pi nas arenas Gravae/Replayme.
 
+### Qualidade da câmera (agent 4.4.0)
+
+O Ops escolhe o perfil de cada câmera e o agente configura a **própria câmera** (não o Shinobi), com o IP
+e o login que já estão no monitor (`host`, `details.muser/mpass`). Código em `camera_quality.py`.
+
+| Perfil | Resolução | fps / GOP | Bitrate |
+|--------|-----------|-----------|---------|
+| `MAX` | maior que a câmera entrega a 30 fps (senão a maior que chega a 24); nunca abaixo de 1080p | 30 / 60 (ou 24 / 48) | CBR 4096 |
+| `FHD` | 1920x1080 | 30 / 60 | CBR 4096 |
+| `HD` | 1280x720 | 30 / 60 | CBR 2048 |
+
+Sempre H.264 e Smart Codec/H.264+ desligado. Rotação/flip não são tocados.
+
+| Rota | Descrição |
+|------|-----------|
+| `GET /camera/info?mid=&brand=` | Marca, modelo, firmware e configuração atual do stream principal |
+| `POST /camera/quality` | `{mid, quality, brand?, httpPort?, allowReboot?, restartMonitor?}` → aplica, relê e devolve `before`/`applied`/`warnings` |
+
+- Hikvision por ISAPI (canal 101); Intelbras/Dahua por `configManager.cgi` (`Encode[0].MainFormat[0]`).
+  Outras marcas: `CAMERA_BRAND_UNSUPPORTED`.
+- Sem `brand`, a marca é descoberta por sonda **sem senha** (status/realm). O MAC não é usado (Intelbras FC+ tem OUI de Hikvision).
+- A senha é tentada **uma vez**: 401 depois de autenticar → `CAMERA_AUTH_FAILED`, sem retentar (Hikvision bloqueia o admin).
+- Hikvision que pede reinício (`statusCode 7`) é reiniciada se `allowReboot` (padrão). Em 50 Hz sem 30 fps vem o aviso `POWERLINE_50HZ`.
+- Se mudou e a câmera não reiniciou, o monitor do Shinobi é reiniciado (só ele). Histórico em `/var/log/gravae/camera-quality.log`.
+
 ### CropMode (agent 4.3.0)
 
 Gravação automática da quadra quando a botoeira falha (detector de pessoas a cada 5 min, 05h–00h).
