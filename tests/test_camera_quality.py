@@ -33,9 +33,16 @@ class FakeCamera(BaseHTTPRequestHandler):
         if not h.startswith('Digest '):
             return False
         p = dict((k, a or b) for k, a, b in re.findall(r'(\w+)=(?:"([^"]*)"|([^\s,]+))', h))
-        ha1 = _md5(f'{p["username"]}:{REALM}:{self.server.password}')
+        srv = self.server
+        if srv.single_use:
+            # Intelbras/Dahua: só o nonce do último desafio vale, e uma vez.
+            if p.get('nonce') != srv.nonce:
+                return False
+            srv.nonce = None
+        nonce = p.get('nonce') if srv.single_use else NONCE
+        ha1 = _md5(f'{p["username"]}:{REALM}:{srv.password}')
         ha2 = _md5(f'{self.command}:{p["uri"]}')
-        return p['response'] == _md5(f'{ha1}:{NONCE}:{p["nc"]}:{p["cnonce"]}:{p["qop"]}:{ha2}')
+        return p['response'] == _md5(f'{ha1}:{nonce}:{p["nc"]}:{p["cnonce"]}:{p["qop"]}:{ha2}')
 
     def _send(self, code, body='', headers=None):
         self.send_response(code)
@@ -54,7 +61,11 @@ class FakeCamera(BaseHTTPRequestHandler):
         if not self._ok_auth():
             if self.headers.get('Authorization'):
                 srv.auth_failures += 1
-            return self._send(401, '', {'WWW-Authenticate': f'Digest realm="{REALM}", qop="auth", nonce="{NONCE}"'})
+            nonce = NONCE
+            if srv.single_use:
+                srv.counter += 1
+                nonce = srv.nonce = f'n{srv.counter}'
+            return self._send(401, '', {'WWW-Authenticate': f'Digest realm="{REALM}", qop="auth", nonce="{nonce}", opaque="", algorithm=MD5'})
         length = int(self.headers.get('Content-Length') or 0)
         body = self.rfile.read(length).decode() if length else ''
         return self._send(200, srv.answer(self.command, self.path, path, body))
@@ -138,8 +149,9 @@ class Intelbras:
         return ''
 
 
-def serve(handler_obj, password=PASS):
+def serve(handler_obj, password=PASS, single_use=False):
     srv = ThreadingHTTPServer(('127.0.0.1', 0), FakeCamera)
+    srv.single_use, srv.nonce, srv.counter = single_use, None, 0
     srv.routes, srv.answer, srv.password = handler_obj.routes, handler_obj.answer, password
     srv.log, srv.auth_failures = [], 0
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -162,8 +174,8 @@ class CameraQualityTest(unittest.TestCase):
             s.shutdown()
             s.server_close()
 
-    def start(self, fake, password=PASS):
-        srv = serve(fake, password)
+    def start(self, fake, password=PASS, single_use=False):
+        srv = serve(fake, password, single_use)
         self._servers = getattr(self, '_servers', []) + [srv]
         return srv
 
@@ -172,7 +184,7 @@ class CameraQualityTest(unittest.TestCase):
         srv = self.start(fake)
         r = cq.apply_quality(monitor(), 'MAX', brand='hikvision', http_port=srv.server_port)
         self.assertEqual((r['applied']['width'], r['applied']['height'], r['applied']['fps']), (2688, 1520, 30))
-        self.assertEqual((r['applied']['codec'], r['applied']['control'], r['applied']['bitrateKbps'], r['applied']['gop']), ('H.264', 'CBR', 4096, 60))
+        self.assertEqual((r['applied']['codec'], r['applied']['control'], r['applied']['bitrateKbps'], r['applied']['gop']), ('H.264', 'CBR', 6144, 60))
         self.assertFalse(r['applied']['smartCodec'])
         self.assertTrue(r['changed'])
         self.assertIn('xmlns="http://www.hikvision.com/ver20/XMLSchema"', fake.channel)
@@ -225,6 +237,14 @@ class CameraQualityTest(unittest.TestCase):
                                         'codec': 'H.264', 'control': 'CBR'})
         self.assertEqual(r['warnings'], [])
 
+    def test_single_use_nonce_like_intelbras(self):
+        # Campo (Country Club, VIP-1230-D-G5): nonce reaproveitado volta 401.
+        fake = Intelbras()
+        srv = self.start(fake, single_use=True)
+        r = cq.apply_quality(monitor(), 'FHD', brand='intelbras', http_port=srv.server_port)
+        self.assertEqual((r['applied']['width'], r['applied']['fps']), (1920, 30))
+        self.assertEqual(srv.auth_failures, 0)
+
     def test_unreachable_camera(self):
         with self.assertRaises(cq.CameraError) as ctx:
             cq.camera_info(monitor(), brand='hikvision', http_port=1)
@@ -241,6 +261,10 @@ class CameraQualityTest(unittest.TestCase):
             cq.apply_quality(monitor(), 'ULTRA', brand='hikvision')
         self.assertEqual(ctx.exception.code, 'INVALID_QUALITY')
 
+    def test_bitrate_grows_with_resolution(self):
+        self.assertEqual([cq.bitrate_for('MAX', r) for r in [(1920, 1080), (2688, 1520), (3840, 2160)]], [4096, 6144, 8192])
+        self.assertEqual(cq.bitrate_for('HD', (1280, 720)), 2048)
+
     def test_dahua_named_resolutions(self):
         kv = cq.parse_kv('caps.MainFormat[0].Video.ResolutionTypes=4M,1080P,1_3M(1280x960),720P\n')
         self.assertEqual(cq.dahua_resolutions(kv)[0], (2560, 1440))
@@ -252,7 +276,7 @@ class CameraQualityRoutesTest(unittest.TestCase):
         self.agent = gravae_agent
 
     def test_version_and_update_list(self):
-        self.assertEqual(self.agent.VERSION, '4.4.0')
+        self.assertEqual(self.agent.VERSION, '4.4.1')
         source = open(self.agent.__file__).read()
         self.assertIn('("camera_quality.py", f"{GITHUB_RAW_URL}/camera_quality.py")', source)
 

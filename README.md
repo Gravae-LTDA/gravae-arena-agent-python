@@ -9,7 +9,7 @@ e o login que já estão no monitor (`host`, `details.muser/mpass`). Código em 
 
 | Perfil | Resolução | fps / GOP | Bitrate |
 |--------|-----------|-----------|---------|
-| `MAX` | maior que a câmera entrega a 30 fps (senão a maior que chega a 24); nunca abaixo de 1080p | 30 / 60 (ou 24 / 48) | CBR 4096 |
+| `MAX` | maior que a câmera entrega a 30 fps (senão a maior que chega a 24); nunca abaixo de 1080p | 30 / 60 (ou 24 / 48) | CBR 4096 até 1080p, 6144 até 4 MP, 8192 acima |
 | `FHD` | 1920x1080 | 30 / 60 | CBR 4096 |
 | `HD` | 1280x720 | 30 / 60 | CBR 2048 |
 

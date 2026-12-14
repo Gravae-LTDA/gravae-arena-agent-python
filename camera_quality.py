@@ -32,11 +32,24 @@ from urllib.parse import quote, urlparse, unquote
 CAMERA_QUALITY_VERSION = 1
 
 QUALITIES = {
-    # bitrate em kbps; CBR 4096 é o padrão validado em campo (até 2688x1520@30)
+    # bitrate em kbps (HD fixo; MAX/FHD sobem com a resolução, ver bitrate_for)
     'MAX': {'label': 'Máxima', 'bitrate': 4096, 'max_height': None, 'min_height': 1080},
     'FHD': {'label': '1080p', 'bitrate': 4096, 'max_height': 1080, 'min_height': 1080},
     'HD': {'label': '720p', 'bitrate': 2048, 'max_height': 720, 'min_height': 720},
 }
+
+def bitrate_for(quality, res):
+    """CBR por resolução: até 1080p 4096; até 4 MP (2688x1520) 6144; acima 8192.
+    Medido em campo: San Marcos (2688x1520@30) roda em 6144. HD fica em 2048."""
+    if quality == 'HD':
+        return QUALITIES['HD']['bitrate']
+    pixels = res[0] * res[1]
+    if pixels <= 1920 * 1088:
+        return 4096
+    if pixels <= 2688 * 1520:
+        return 6144
+    return 8192
+
 
 TARGET_FPS = 30
 FALLBACK_FPS = 24
@@ -69,8 +82,8 @@ def _parse_challenges(headers):
 
 
 class CameraHttp:
-    """Cliente HTTP mínimo para câmeras. Guarda o desafio Digest e reaproveita
-    o nonce (nc crescente). Depois de um 401 autenticado, fica 'morto'."""
+    """Cliente HTTP mínimo para câmeras. Desafio Digest novo a cada pedido.
+    Depois de um 401 autenticado, fica 'morto' (sem nova tentativa de senha)."""
 
     def __init__(self, host, user, password, port=80, timeout=DEFAULT_TIMEOUT):
         self.host = host
@@ -158,19 +171,18 @@ class CameraHttp:
         headers = {'User-Agent': 'gravae-agent', 'Connection': 'close'}
         if content_type:
             headers['Content-Type'] = content_type
-        sent_auth = False
-        if auth and self._scheme:
-            headers['Authorization'] = self._auth_header(method, uri)
-            sent_auth = True
-        resp, data = self._send(method, uri, body, headers)
+        # Nunca reaproveita nonce: Intelbras/Dahua aceitam cada nonce uma vez
+        # só, e um nonce velho volta 401 (que a câmera pode contar como senha
+        # errada). Cada pedido: desafio novo sem senha → um envio com senha.
+        if auth and body is not None:
+            # Desafio por GET sem corpo: câmera que recusa (401) sem ler o corpo
+            # de um PUT derruba a conexão no meio do envio.
+            resp, data = self._send('GET', uri, None, {k: v for k, v in headers.items() if k != 'Content-Type'})
+            if resp.status != 401:
+                resp, data = self._send(method, uri, body, headers)
+        else:
+            resp, data = self._send(method, uri, body, headers)
         if resp.status == 401 and auth:
-            stale = False
-            if sent_auth:
-                ch = _parse_challenges(resp.headers.get_all('WWW-Authenticate') or [])
-                stale = any(c[0] == 'digest' and str(c[1].get('stale', '')).lower() == 'true' for c in ch)
-                if not stale:
-                    self.dead = True
-                    raise CameraError('CAMERA_AUTH_FAILED')
             if not self._take_challenge(resp):
                 raise CameraError('CAMERA_AUTH_UNSUPPORTED')
             headers['Authorization'] = self._auth_header(method, uri)
@@ -384,7 +396,6 @@ def hik_current(xml):
 
 
 def hik_apply(cli, quality, allow_reboot):
-    q = QUALITIES[quality]
     channel = '/ISAPI/Streaming/channels/101'
     status, xml = cli.request('GET', channel)
     if status != 200:
@@ -398,7 +409,6 @@ def hik_apply(cli, quality, allow_reboot):
         raise CameraError('CAMERA_CAPS_UNKNOWN', 'câmera não informou as resoluções')
     candidates = pick_resolution(resolutions, quality)
     table = hik_fps_by_resolution(caps)
-    bitrate = q['bitrate']
     reboot = False
     state = {'xml': xml}
 
@@ -408,7 +418,7 @@ def hik_apply(cli, quality, allow_reboot):
         # Sem tabela: grava a resolução e relê o capabilities (o maxFrameRate
         # oferecido depende da resolução gravada).
         cur_fps = _tag(state['xml'], 'maxFrameRate')
-        trial = hik_build(state['xml'], res, int(cur_fps) if cur_fps and cur_fps.isdigit() else 2500, bitrate)
+        trial = hik_build(state['xml'], res, int(cur_fps) if cur_fps and cur_fps.isdigit() else 2500, bitrate_for(quality, res))
         s, b = cli.request('PUT', channel, trial, 'application/xml')
         _hik_ok(s, b)
         state['xml'] = trial
@@ -418,7 +428,7 @@ def hik_apply(cli, quality, allow_reboot):
     res, fps = choose_with_fps(candidates, fps_for)
     if not res or not fps:
         raise CameraError('CAMERA_CAPS_UNKNOWN', 'sem fps compatível')
-    final = hik_build(state['xml'], res, fps, bitrate)
+    final = hik_build(state['xml'], res, fps, bitrate_for(quality, res))
     s, b = cli.request('PUT', channel, final, 'application/xml')
     reboot = _hik_ok(s, b) or reboot
     warnings = []
@@ -521,7 +531,6 @@ def dahua_info(cli, brand_hint=None):
 
 
 def dahua_apply(cli, quality):
-    q = QUALITIES[quality]
     s, body = cli.request('GET', '/cgi-bin/configManager.cgi?action=getConfig&name=Encode')
     if s != 200:
         raise CameraError('CAMERA_REJECTED', f'getConfig Encode HTTP {s}')
@@ -546,7 +555,7 @@ def dahua_apply(cli, quality):
     for res in candidates:
         params = [
             ('Compression', 'H.264'), ('Width', res[0]), ('Height', res[1]), ('BitRateControl', 'CBR'),
-            ('BitRate', q['bitrate']), ('FPS', fps), ('GOP', fps * 2),
+            ('BitRate', bitrate_for(quality, res)), ('FPS', fps), ('GOP', fps * 2),
         ]
         qs = '&'.join(f'{quote(prefix + k, safe="[].")}={quote(str(v), safe="")}' for k, v in params)
         s, rbody = cli.request('GET', f'/cgi-bin/configManager.cgi?action=setConfig&{qs}')
