@@ -256,6 +256,13 @@ class CameraQualityTest(unittest.TestCase):
         with self.assertRaises(cq.CameraError):
             cq.camera_target({'host': '10.0.0.5', 'details': {}})
 
+    def test_target_decodes_url_encoded_mpass(self):
+        # Cadastro grava a senha codificada para URL ('@' -> '%40'); a câmera quer a original.
+        m = {'host': '192.168.0.191', 'details': {'muser': 'admin', 'mpass': '%40S3g708090'}}
+        self.assertEqual(cq.camera_target(m), ('192.168.0.191', 'admin', '@S3g708090'))
+        plain = {'host': '192.168.0.191', 'details': {'muser': 'admin', 'mpass': 'abc%zz'}}
+        self.assertEqual(cq.camera_target(plain)[2], 'abc%zz')
+
     def test_invalid_quality(self):
         with self.assertRaises(cq.CameraError) as ctx:
             cq.apply_quality(monitor(), 'ULTRA', brand='hikvision')
@@ -276,7 +283,7 @@ class CameraQualityRoutesTest(unittest.TestCase):
         self.agent = gravae_agent
 
     def test_version_and_update_list(self):
-        self.assertEqual(self.agent.VERSION, '4.4.1')
+        self.assertEqual(self.agent.VERSION, '4.4.2')
         source = open(self.agent.__file__).read()
         self.assertIn('("camera_quality.py", f"{GITHUB_RAW_URL}/camera_quality.py")', source)
 

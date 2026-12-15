@@ -13,12 +13,12 @@ import crop_mode  # noqa: E402
 
 class CropModeRoutesTest(unittest.TestCase):
     def test_version_is_4_4_1_and_module_ships_with_update(self):
-        self.assertEqual(gravae_agent.VERSION, '4.4.1')
+        self.assertEqual(gravae_agent.VERSION, '4.4.2')
 
     def test_status_passes_agent_version(self):
         with mock.patch.object(crop_mode, 'status', return_value={'installed': False}) as status:
             self.assertEqual(gravae_agent.handle_crop_mode('/crop-mode/status'), ({'installed': False}, 200))
-        status.assert_called_once_with('4.4.1')
+        status.assert_called_once_with('4.4.2')
 
     def test_apply_strips_op_and_waits_briefly(self):
         with mock.patch.object(crop_mode, 'apply', return_value={'version': 2}) as apply:

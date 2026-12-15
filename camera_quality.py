@@ -219,7 +219,18 @@ def camera_target(monitor):
         raise CameraError('CAMERA_HOST_MISSING')
     if not user:
         raise CameraError('CAMERA_NO_CREDENTIALS')
-    return host, user, password
+    # O cadastro grava muser/mpass já codificados para URL quando a senha tem
+    # caractere especial ('@S3g...' vira '%40S3g...'): o RTSP funciona porque a
+    # URL espera assim, mas a câmera recusa o login HTTP. Senha de verdade com
+    # '%XX' é improvável; a codificada é o caso comum (Aloha Itupeva, 12/2026).
+    return host, _decoded(user), _decoded(password)
+
+
+_PCT = re.compile(r'%[0-9A-Fa-f]{2}')
+
+
+def _decoded(value):
+    return unquote(value) if _PCT.search(value or '') else value
 
 
 # ─── Marca ───────────────────────────────────────────────────────────────────
