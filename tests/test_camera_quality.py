@@ -283,7 +283,7 @@ class CameraQualityRoutesTest(unittest.TestCase):
         self.agent = gravae_agent
 
     def test_version_and_update_list(self):
-        self.assertEqual(self.agent.VERSION, '4.4.2')
+        self.assertEqual(self.agent.VERSION, '4.4.3')
         source = open(self.agent.__file__).read()
         self.assertIn('("camera_quality.py", f"{GITHUB_RAW_URL}/camera_quality.py")', source)
 
