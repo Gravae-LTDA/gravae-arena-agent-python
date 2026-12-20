@@ -57,3 +57,9 @@ class MonitorPublishersTests(TestCase):
         self.r.execute(self.command('a','cam2'));self.r.execute(self.command('b','cam14'))
         self.r.streams['a']['deadline']=time.monotonic()-1;self.r.reap_publishers()
         self.assertEqual(list(self.r.streams),['b']);self.assertTrue(self.r.marker.exists())
+    def test_publisher_argv_has_no_ffmpeg_duration_limit(self):
+        self.r.execute(self.command('a','cam2'))
+        argv=self.spawn.call_args[0][0]
+        self.assertNotIn('-t',argv)
+        self.assertTrue(argv[-1].endswith('/a'))
+        self.assertGreater(self.r.streams['a']['deadline'],time.monotonic())
