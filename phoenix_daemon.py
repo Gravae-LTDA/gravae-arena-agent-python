@@ -38,7 +38,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 # === Configuration ===
-VERSION = "1.19.1"
+VERSION = "1.19.2"
 LOG_DIR = Path("/var/log/gravae")
 LOG_FILE = LOG_DIR / "phoenix.log"
 ALERT_DB = LOG_DIR / "alerts.db"
@@ -1533,9 +1533,22 @@ class PressToVideoAuditor:
 
     # ---------- fontes ----------
     def _press_log(self):
-        for p in glob.glob("/home/*/Documents/*/logs/button_presses_details.txt"):
-            return Path(p)
-        return None
+        """O log em uso. Pi reinstalada tem duas pastas (Gravae e Replayme): vale
+        a que foi escrita por ultimo, nao a primeira do glob."""
+        def mtime(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0
+        logs = glob.glob("/home/*/Documents/*/logs/button_presses_details.txt")
+        return Path(max(logs, key=mtime)) if logs else None
+
+    def _daemon_files(self):
+        """button-daemon.py candidatos, primeiro o da pasta do log em uso."""
+        achados = glob.glob("/home/*/Documents/*/button-daemon.py")
+        log_path = self._press_log()
+        ativo = str(log_path.parent.parent / "button-daemon.py") if log_path else None
+        return sorted(achados, key=lambda p: p != ativo)
 
     def _label_to_mids(self):
         """Mapa 'rotulo do botao' -> LISTA de mids, lido do BTN_TRIGGERS.
@@ -1545,20 +1558,66 @@ class PressToVideoAuditor:
         registrarem evento — se um falhar e o outro nao, e' perda.
         """
         mapping = {}
-        for p in glob.glob("/home/*/Documents/*/button-daemon.py"):
+        for p in self._daemon_files():
             try:
                 txt = Path(p).read_text(errors="replace")
             except Exception:
                 continue
-            # ('http://.../motion/<ke>/<mid>?...', 'Quadra 1'),
-            for mid, label in re.findall(
-                r"/motion/[^/]+/([a-zA-Z0-9_]+)\?[^']*',\s*'([^']+)'", txt
-            ):
-                alvos = mapping.setdefault(label, [])
-                if mid not in alvos:
-                    alvos.append(mid)
+            mapping = self._parse_triggers(txt)
             break
         return mapping
+
+    @staticmethod
+    def _parse_triggers(txt):
+        """{rotulo: [mid, ...]} do texto do button-daemon, nos formatos em campo.
+
+          ('http://.../motion/<ke>/<mid>?...', 'Quadra 1')
+          {'url': "http://.../motion/<ke>/<mid>?...", 'label': "quadra 1"}
+          ("http://.../motion/" + GROUP_KEY + "/<mid>?...", "quadra01_camera01")
+          {'urls': ["http://.../<mid1>?...", "http://.../<mid2>?..."], 'label': "Campo 1"}
+
+        Ate' a 1.19.1 so' o primeiro era lido. Nos outros o mapa saia vazio e TODO
+        aperto era pulado calado: no Tenis Clube Paulista a quadra 1 ficou sem
+        gravar e o status dizia audited=0, lost=0 (30/12/2026).
+        """
+        mapping = {}
+        sem_rotulo = []  # urls de uma lista: o rotulo vem depois, valendo para todas
+        for m in re.finditer(
+            r"""(?P<a>['"])[^'"\n]*/motion/[^/\n]+/(?P<mid>[\w-]+)\?(?:(?!(?P=a))[^\n])*(?P=a)"""
+            r"""(?:\s*,\s*(?:['"]\w+['"]\s*:\s*)?(?P<q>['"])(?P<rotulo>(?:(?!(?P=q))[^\n/])+)(?P=q)(?!\s*:))?"""
+            r"""|['"]label['"]\s*:\s*(?P<q2>['"])(?P<label>(?:(?!(?P=q2))[^\n])+)(?P=q2)""", txt
+        ):
+            if m["mid"] and not m["rotulo"]:
+                sem_rotulo.append(m["mid"])
+                continue
+            mids = [m["mid"]] if m["mid"] else sem_rotulo
+            alvos = mapping.setdefault((m["rotulo"] or m["label"]).strip(), []) if mids else []
+            alvos.extend(x for x in dict.fromkeys(mids) if x not in alvos)
+            sem_rotulo = []
+        return mapping
+
+    @staticmethod
+    def _mids_do_aperto(label2mids, label):
+        """Monitores que o aperto deveria ter gravado, ou [] se nao da' para saber.
+
+        Botao com mais de uma camera sai no log com os rotulos juntos
+        ("campo01_camera01, campo01_camera02"). Se um deles for desconhecido o
+        aperto inteiro e' nao auditavel: conferir so' o resto esconderia a perda.
+        """
+        label = label.strip()
+        if label in label2mids:
+            return label2mids[label]
+        mids = []
+        for parte in label.split(", "):
+            if parte.strip() not in label2mids:
+                return []
+            mids.extend(m for m in label2mids[parte.strip()] if m not in mids)
+        return mids
+
+    def _monitores(self):
+        """mids do Shinobi: daemon que monta a URL em funcao loga o proprio mid."""
+        out = self._mysql("SELECT mid FROM Monitors;") or ""
+        return {l.strip() for l in out.splitlines() if l.strip()}
 
     def _recent_presses(self, since):
         """[(datetime, label)] do log do daemon, a partir de `since`."""
@@ -1777,7 +1836,7 @@ class PressToVideoAuditor:
         if not presses:
             return False
 
-        label2mids = self._label_to_mids()
+        label2mids = {**{mid: [mid] for mid in self._monitores()}, **self._label_to_mids()}
         eventos = self._events_since(janela_inicio - timedelta(seconds=self.LOCK_WINDOW))
         if eventos is None:
             log.debug("[press-audit] sem acesso ao banco do Shinobi; pulando")
@@ -1786,10 +1845,12 @@ class PressToVideoAuditor:
 
         auditados = 0
         perdidos = []
+        ignorados = {}  # rotulo -> apertos que nao da' para auditar
         for ts, label in presses:
-            mids = label2mids.get(label) or []
+            mids = self._mids_do_aperto(label2mids, label)
             if not mids:
-                continue  # rotulo desconhecido: nao da' para auditar
+                ignorados[label] = ignorados.get(label, 0) + 1
+                continue
             faltando, travados = [], 0
             for mid in mids:
                 ev = eventos.get(mid, [])
@@ -1813,6 +1874,10 @@ class PressToVideoAuditor:
         self.last_ts = presses[-1][0].strftime("%Y-%m-%d %H:%M:%S")
         self._save_state(self.last_ts)
 
+        if ignorados:
+            log.warning(f"[press-audit] {sum(ignorados.values())} aperto(s) NAO auditado(s): "
+                        f"botao sem camera conhecida no button-daemon — {ignorados}")
+
         por_quadra = {}
         for _, lbl, _ in perdidos:
             por_quadra[lbl] = por_quadra.get(lbl, 0) + 1
@@ -1828,6 +1893,7 @@ class PressToVideoAuditor:
         corte = (now - timedelta(seconds=self.STATUS_TTL)).strftime("%Y-%m-%d %H:%M:%S")
         hist = [h for h in self._load_history() if h.get("t", "") >= corte]
         hist.append({"t": now.strftime("%Y-%m-%d %H:%M:%S"), "audited": auditados,
+                     "unaudited": ignorados,
                      "lost": [[f"{t:%Y-%m-%d %H:%M:%S}", lbl, fs] for t, lbl, fs in perdidos]})
         self._save_history(hist)
         tot_aud = sum(h.get("audited", 0) for h in hist)
@@ -1837,9 +1903,15 @@ class PressToVideoAuditor:
             quadra_janela[lbl] = quadra_janela.get(lbl, 0) + 1
         ex_janela = [f"{t} {lbl} (sem evento em: {', '.join(fs)})" for t, lbl, fs in tot_lost[-10:]]
 
+        ign_janela = {}
+        for h in hist:
+            for lbl, n in (h.get("unaudited") or {}).items():
+                ign_janela[lbl] = ign_janela.get(lbl, 0) + n
+
         # Status sempre publicado (inclusive limpo), para o OPS distinguir
-        # "auditado e sem perda" de "sem dado nenhum".
-        self._write_status(tot_aud, len(tot_lost), quadra_janela, ex_janela)
+        # "auditado e sem perda" de "sem dado nenhum" e de "teve aperto que o
+        # auditor nao soube conferir" (unaudited > 0).
+        self._write_status(tot_aud, len(tot_lost), quadra_janela, ex_janela, ign_janela)
 
         if not perdidos:
             return False
@@ -1867,7 +1939,7 @@ class PressToVideoAuditor:
         )
         return True
 
-    def _write_status(self, auditados, perdidos, por_quadra, exemplos):
+    def _write_status(self, auditados, perdidos, por_quadra, exemplos, ignorados):
         """Publica o resultado para o agent expor em /phoenix/status."""
         try:
             self.STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1878,6 +1950,8 @@ class PressToVideoAuditor:
                 "lost": perdidos,
                 "byCourt": por_quadra,
                 "examples": exemplos,
+                "unaudited": sum(ignorados.values()),
+                "unauditedByCourt": ignorados,
                 "lockWindowSeconds": self.LOCK_WINDOW,
             }))
         except Exception as e:
