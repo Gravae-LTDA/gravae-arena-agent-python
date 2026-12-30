@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import glob
+import hashlib
 import json
 import time
 import uuid
@@ -38,7 +39,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 # === Configuration ===
-VERSION = "1.19.1"
+VERSION = "1.20.0"
 LOG_DIR = Path("/var/log/gravae")
 LOG_FILE = LOG_DIR / "phoenix.log"
 ALERT_DB = LOG_DIR / "alerts.db"
@@ -1471,6 +1472,171 @@ class EmptyCutWatchdog:
         if len(self.seen) > 5000:
             self.seen = set(list(self.seen)[-1000:])
         return acted
+
+# === Camera Photo Warmup (Hikvision + alarm input) ===
+class CameraPhotoWarmup:
+    """Tira a primeira foto da camera logo depois que ela liga.
+
+    Smash Padel Club, 29/12/2026 (4x DS-2CD2163G2-LIS2U, V5.7.23): a PRIMEIRA
+    foto depois do boot para o video por 0,4 s. Em arena de alarm input a foto
+    e' tirada no aperto, entao o primeiro lance depois de cada queda de energia
+    saia com uma travada bem no aperto. Medido no RTSP direto da camera; o
+    tamanho da foto nao muda nada, e pedir uma foto antes tira a travada.
+
+    NAO gera aperto: e' um GET de imagem na ISAPI. Nao mexe na entrada de
+    alarme, nao passa pelo FTP e nao vira Event no Shinobi.
+
+    Travas:
+    - uma foto por boot, e so' com a camera ligada ha' STABLE_SECONDS;
+    - PHOTO_COOLDOWN entre fotos e MAX_PHOTOS_PER_DAY por camera;
+    - camera reiniciando sem parar (BOOT_LOOP_COUNT em 1 h): nenhuma foto, so'
+      um alerta por dia, ate' ela estabilizar;
+    - senha recusada: uma tentativa e para (errar de novo bloqueia o admin da
+      Hikvision), ate' a senha do monitor mudar.
+    O estado fica em disco: reiniciar o phoenix nao zera nenhuma trava.
+    """
+
+    STABLE_SECONDS = 60
+    PHOTO_COOLDOWN = 120           # luz que cai 2x seguidas ainda precisa da foto
+    MAX_PHOTOS_PER_DAY = 6
+    BOOT_LOOP_COUNT = 3
+    BOOT_LOOP_WINDOW = 3600
+    BOOT_TOLERANCE = 45            # folga ao comparar "ligada desde"
+    UNSUPPORTED_RETRY = 86400
+    STATE_FILE = LOG_DIR / "camera_warmup.json"
+
+    def __init__(self):
+        self.state = self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.STATE_FILE.read_text())
+            return {k: v for k, v in data.items() if isinstance(v, dict)}
+        except Exception:
+            return {}
+
+    def _save(self):
+        try:
+            tmp = self.STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.state))
+            os.replace(tmp, self.STATE_FILE)
+        except Exception as e:
+            log.debug(f"[camera-warmup] estado nao salvo: {type(e).__name__}")
+
+    def _client(self, host, user, password):
+        from camera_quality import CameraHttp   # uma tentativa de senha so'
+        return CameraHttp(host, user, password, timeout=6)
+
+    def _cameras(self, monitors):
+        """-> {host: (mid, user, password)} das Hikvision ligadas no Shinobi."""
+        from camera_quality import camera_target
+        out = {}
+        for m in monitors or []:
+            if m.get("mode") not in ("start", "record"):
+                continue
+            details = m.get("details") or {}
+            text = details if isinstance(details, str) else json.dumps(details)
+            # Caminho RTSP da Hikvision; outras marcas nem recebem pedido.
+            if "/streaming/channels/" not in text.replace("\\/", "/").lower():
+                continue
+            try:
+                host, user, password = camera_target(m)
+            except Exception:
+                continue
+            out.setdefault(host, (m.get("mid", ""), user, password))
+        return out
+
+    def check(self, monitors, now=None):
+        """Uma passada. Devolve quantas fotos pediu."""
+        now = time.time() if now is None else now
+        photos = 0
+        for host, (mid, user, password) in self._cameras(monitors).items():
+            try:
+                photos += self._check_camera(host, mid, user, password, now)
+            except Exception as e:
+                # So' o tipo do erro: a mensagem pode trazer endereco com senha.
+                log.debug(f"[camera-warmup] {mid}: {type(e).__name__}")
+        return photos
+
+    def _check_camera(self, host, mid, user, password, now):
+        st = self.state.setdefault(host, {})
+        cred = hashlib.sha256(f"{user}\0{password}".encode()).hexdigest()[:16]
+        if st.get("auth_failed") == cred:
+            return 0
+        if 0 <= now - st.get("unsupported_at", -1e12) < self.UNSUPPORTED_RETRY:
+            return 0
+
+        cli = self._client(host, user, password)
+        try:
+            status, xml = cli.request("GET", "/ISAPI/System/status")
+        except Exception as e:
+            if getattr(e, "code", "") == "CAMERA_AUTH_FAILED":
+                st["auth_failed"] = cred
+                self._save()
+                log.warning(f"[camera-warmup] {mid}: senha recusada; nao tento de novo ate' ela mudar")
+            return 0                       # fora do ar: tenta na proxima passada
+        m = re.search(r"<deviceUpTime>\s*(\d+)", xml or "")
+        if status != 200 or not m:
+            st["unsupported_at"] = now
+            self._save()
+            return 0
+        uptime = int(m.group(1))
+        boot_at = now - uptime
+
+        known = st.get("boot_at")
+        if known is None or abs(boot_at - known) > self.BOOT_TOLERANCE:
+            boots = [t for t in st.get("boots", []) if 0 <= now - t < self.BOOT_LOOP_WINDOW]
+            if known is not None:          # a 1a vez que vejo a camera nao e' reboot
+                boots.append(now)
+            st.update(boot_at=boot_at, boots=boots[-20:], done=False)
+            self._save()
+        else:
+            st["boot_at"] = boot_at        # acompanha a deriva do relogio
+
+        if st.get("done"):
+            return 0
+
+        boots = [t for t in st.get("boots", []) if 0 <= now - t < self.BOOT_LOOP_WINDOW]
+        if len(boots) >= self.BOOT_LOOP_COUNT:
+            if not 0 <= now - st.get("loop_alert_at", -1e12) < 86400:
+                st["loop_alert_at"] = now
+                self._save()
+                log.warning(f"[camera-warmup] {mid} reiniciou {len(boots)}x em 1h; sem fotos ate' estabilizar")
+                alerts.add("camera_reboot_loop", "warning",
+                           f"Camera {mid} reiniciou {len(boots)} vezes na ultima hora — checar energia/PoE",
+                           {"monitor_id": mid, "reboots_last_hour": len(boots)})
+            return 0
+        if uptime < self.STABLE_SECONDS:
+            return 0
+        shots = [t for t in st.get("photos", []) if 0 <= now - t < 86400]
+        if len(shots) >= self.MAX_PHOTOS_PER_DAY or (shots and now - shots[-1] < self.PHOTO_COOLDOWN):
+            return 0
+
+        # Conta e grava ANTES de pedir: se algo cair no meio, a trava ja' vale.
+        st["photos"] = shots + [now]
+        self._save()
+        status = None
+        try:
+            status, _ = cli.request("GET", f"/ISAPI/Streaming/channels/{self._photo_channel(cli)}/picture")
+        except Exception as e:
+            log.debug(f"[camera-warmup] {mid}: foto falhou ({type(e).__name__})")
+        if status == 200:
+            st["done"] = True
+            self._save()
+            log.info(f"[camera-warmup] {mid}: primeira foto feita (ligada ha' {uptime}s)")
+        return 1
+
+    def _photo_channel(self, cli):
+        """Canal de onde sai a foto do aperto. A parada e' por canal: aquecer o
+        101 nao adianta se o evento fotografa o 102."""
+        try:
+            status, xml = cli.request("GET", "/ISAPI/ContentMgmt/record/tracks/103")
+            m = re.search(r"<SrcUrl>[^<]*/channels/(10[12])\s*<", xml or "", re.I)
+            if status == 200 and m:
+                return m.group(1)
+        except Exception:
+            pass
+        return "101"
 
 # === Press-to-Video Auditor ===
 class PressToVideoAuditor:
@@ -3330,6 +3496,7 @@ class PhoenixDaemon:
         self.shinobi_epipe_detector = ShinobiCrashLoopDetector(self.service_guardian)
         self.press_auditor = PressToVideoAuditor()
         self.empty_cut_watchdog = EmptyCutWatchdog()
+        self.camera_warmup = CameraPhotoWarmup()
 
         # Setup signal handlers
         signal.signal(signal.SIGTERM, self._handle_signal)
@@ -3422,6 +3589,12 @@ class PhoenixDaemon:
             log.warning(f"Setup check failed: {e}")
             return False
 
+    def _run_camera_warmup(self):
+        try:
+            self.camera_warmup.check(self._get_shinobi_watcher().get_monitors_status())
+        except Exception as e:
+            log.debug(f"Camera warmup error: {type(e).__name__}")
+
     def _run_speed_test(self):
         try:
             self.resources.check_speed()
@@ -3477,6 +3650,9 @@ class PhoenixDaemon:
         PRESS_AUDIT_INTERVAL = 300  # 5 minutes
         EMPTY_CUT_CHECK_INTERVAL = 120  # 2 minutes
         last_empty_cut_check = 0
+        CAMERA_WARMUP_INTERVAL = 60
+        last_camera_warmup = 0
+        warmup_thread = None
 
         while self.running:
             now = time.time()
@@ -3548,6 +3724,14 @@ class PhoenixDaemon:
                     except Exception as e:
                         log.debug(f"Empty-cut check error: {e}")
                     last_empty_cut_check = now
+
+                # Primeira foto da camera depois que ela liga (so' alarm input).
+                # Em thread, uma por vez: camera fora do ar demora a responder.
+                if now - last_camera_warmup >= CAMERA_WARMUP_INTERVAL and has_alarm_input():
+                    if warmup_thread is None or not warmup_thread.is_alive():
+                        warmup_thread = threading.Thread(target=self._run_camera_warmup, name="camera-warmup", daemon=True)
+                        warmup_thread.start()
+                    last_camera_warmup = now
 
                 # Auditoria aperto -> video (a cada 5 minutos)
                 # Pega a falha que nenhum outro check enxerga: o Shinobi responde
