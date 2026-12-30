@@ -108,6 +108,41 @@ class PressAudit(unittest.TestCase):
         self.assertEqual(self.alerts.add.call_args[0][0], 'press_audit_clock_skew')
         self.assertFalse((Path(self.tmp) / 'press_audit.json').exists())
 
+    def test_le_todos_os_formatos_de_daemon(self):
+        casos = {
+            "tupla": "26: [\n    ('http://localhost:8080/K/motion/Ke/q1_c1?data={plug:GPIO26,confidence:100}', 'q1_c1'),\n],",
+            "dict": "19: {'url': \"http://127.0.0.1:8080/K/motion/Ke/q1_c1?data={plug:Quadra1,confidence:197.4}\", 'label': \"q1_c1\"},",
+            "concatenada": '26: [("http://localhost:8080/" + K + "/motion/" + GROUP_KEY + "/q1_c1?data={plug:GPIO26}", "q1_c1")],',
+            "json na url": """('http://localhost:8080/K/motion/Ke/q1_c1?data={"plug":"camera1","name":"stairs"}', 'q1_c1'),""",
+            "espaco no rotulo": "('http://127.0.0.1:8080/K/motion/Ke/q1_c1?data={plug:Quadra1}', ' q1_c1'),",
+        }
+        for nome, txt in casos.items():
+            with self.subTest(nome):
+                self.assertEqual(self.A._parse_triggers(txt), {'q1_c1': ['q1_c1']})
+
+    def test_botao_sem_rotulo_nao_inventa_um(self):
+        self.assertEqual(self.A._parse_triggers("5: {'url': 'http://h/K/motion/Ke/q1_c1?data={}', 'gpio': 5},"), {})
+
+    def test_botao_de_duas_cameras_acusa_a_que_falhou(self):
+        t = self.now - timedelta(minutes=10)
+        self.presses = [(t, 'Campo 1, Campo 2')]
+        self.events = {'campo01_camera01': [t]}
+        self.assertTrue(self.a.check())
+        self.assertIn('campo02_camera01', self.status()['examples'][0])
+        self.assertNotIn('campo01_camera01', self.status()['examples'][0])
+
+    def test_aperto_sem_camera_conhecida_aparece_no_status(self):
+        t = self.now - timedelta(minutes=10)
+        self.presses = [(t, 'Quadra X'), (t + timedelta(seconds=30), 'Campo 1, Quadra X')]
+        self.assertFalse(self.a.check())
+        st = self.status()
+        self.assertEqual((st['audited'], st['lost'], st['unaudited']), (0, 0, 2))
+        self.assertEqual(st['unauditedByCourt'], {'Quadra X': 1, 'Campo 1, Quadra X': 1})
+        # o historico acumula na janela
+        self.presses = [(self.now - timedelta(minutes=5), 'Quadra X')]
+        self.a.check()
+        self.assertEqual(self.status()['unaudited'], 3)
+
 
 if __name__ == '__main__':
     unittest.main()

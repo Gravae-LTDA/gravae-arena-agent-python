@@ -38,7 +38,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 # === Configuration ===
-VERSION = "1.19.1"
+VERSION = "1.19.2"
 LOG_DIR = Path("/var/log/gravae")
 LOG_FILE = LOG_DIR / "phoenix.log"
 ALERT_DB = LOG_DIR / "alerts.db"
@@ -1550,15 +1550,49 @@ class PressToVideoAuditor:
                 txt = Path(p).read_text(errors="replace")
             except Exception:
                 continue
-            # ('http://.../motion/<ke>/<mid>?...', 'Quadra 1'),
-            for mid, label in re.findall(
-                r"/motion/[^/]+/([a-zA-Z0-9_]+)\?[^']*',\s*'([^']+)'", txt
-            ):
-                alvos = mapping.setdefault(label, [])
-                if mid not in alvos:
-                    alvos.append(mid)
+            mapping = self._parse_triggers(txt)
             break
         return mapping
+
+    @staticmethod
+    def _parse_triggers(txt):
+        """{rotulo: [mid, ...]} do texto do button-daemon, nos formatos em campo.
+
+          ('http://.../motion/<ke>/<mid>?...', 'Quadra 1')
+          {'url': "http://.../motion/<ke>/<mid>?...", 'label': "quadra 1"}
+          ("http://.../motion/" + GROUP_KEY + "/<mid>?...", "quadra01_camera01")
+
+        Ate' a 1.19.1 so' o primeiro era lido. Nos outros o mapa saia vazio e TODO
+        aperto era pulado calado: no Tenis Clube Paulista a quadra 1 ficou sem
+        gravar e o status dizia audited=0, lost=0 (30/12/2026).
+        """
+        mapping = {}
+        for mid, _aspas, label in re.findall(
+            r"""/motion/[^/\n]+/([\w-]+)\?(?:[^'\n]*'|[^"\n]*")\s*,\s*"""
+            r"""(?:['"]\w+['"]\s*:\s*)?(['"])((?:(?!\2)[^\n])+)\2(?!\s*:)""", txt
+        ):
+            alvos = mapping.setdefault(label.strip(), [])
+            if mid not in alvos:
+                alvos.append(mid)
+        return mapping
+
+    @staticmethod
+    def _mids_do_aperto(label2mids, label):
+        """Monitores que o aperto deveria ter gravado, ou [] se nao da' para saber.
+
+        Botao com mais de uma camera sai no log com os rotulos juntos
+        ("campo01_camera01, campo01_camera02"). Se um deles for desconhecido o
+        aperto inteiro e' nao auditavel: conferir so' o resto esconderia a perda.
+        """
+        label = label.strip()
+        if label in label2mids:
+            return label2mids[label]
+        mids = []
+        for parte in label.split(", "):
+            if parte.strip() not in label2mids:
+                return []
+            mids.extend(m for m in label2mids[parte.strip()] if m not in mids)
+        return mids
 
     def _recent_presses(self, since):
         """[(datetime, label)] do log do daemon, a partir de `since`."""
@@ -1786,10 +1820,12 @@ class PressToVideoAuditor:
 
         auditados = 0
         perdidos = []
+        ignorados = {}  # rotulo -> apertos que nao da' para auditar
         for ts, label in presses:
-            mids = label2mids.get(label) or []
+            mids = self._mids_do_aperto(label2mids, label)
             if not mids:
-                continue  # rotulo desconhecido: nao da' para auditar
+                ignorados[label] = ignorados.get(label, 0) + 1
+                continue
             faltando, travados = [], 0
             for mid in mids:
                 ev = eventos.get(mid, [])
@@ -1813,6 +1849,10 @@ class PressToVideoAuditor:
         self.last_ts = presses[-1][0].strftime("%Y-%m-%d %H:%M:%S")
         self._save_state(self.last_ts)
 
+        if ignorados:
+            log.warning(f"[press-audit] {sum(ignorados.values())} aperto(s) NAO auditado(s): "
+                        f"botao sem camera conhecida no button-daemon — {ignorados}")
+
         por_quadra = {}
         for _, lbl, _ in perdidos:
             por_quadra[lbl] = por_quadra.get(lbl, 0) + 1
@@ -1828,6 +1868,7 @@ class PressToVideoAuditor:
         corte = (now - timedelta(seconds=self.STATUS_TTL)).strftime("%Y-%m-%d %H:%M:%S")
         hist = [h for h in self._load_history() if h.get("t", "") >= corte]
         hist.append({"t": now.strftime("%Y-%m-%d %H:%M:%S"), "audited": auditados,
+                     "unaudited": ignorados,
                      "lost": [[f"{t:%Y-%m-%d %H:%M:%S}", lbl, fs] for t, lbl, fs in perdidos]})
         self._save_history(hist)
         tot_aud = sum(h.get("audited", 0) for h in hist)
@@ -1837,9 +1878,15 @@ class PressToVideoAuditor:
             quadra_janela[lbl] = quadra_janela.get(lbl, 0) + 1
         ex_janela = [f"{t} {lbl} (sem evento em: {', '.join(fs)})" for t, lbl, fs in tot_lost[-10:]]
 
+        ign_janela = {}
+        for h in hist:
+            for lbl, n in (h.get("unaudited") or {}).items():
+                ign_janela[lbl] = ign_janela.get(lbl, 0) + n
+
         # Status sempre publicado (inclusive limpo), para o OPS distinguir
-        # "auditado e sem perda" de "sem dado nenhum".
-        self._write_status(tot_aud, len(tot_lost), quadra_janela, ex_janela)
+        # "auditado e sem perda" de "sem dado nenhum" e de "teve aperto que o
+        # auditor nao soube conferir" (unaudited > 0).
+        self._write_status(tot_aud, len(tot_lost), quadra_janela, ex_janela, ign_janela)
 
         if not perdidos:
             return False
@@ -1867,7 +1914,7 @@ class PressToVideoAuditor:
         )
         return True
 
-    def _write_status(self, auditados, perdidos, por_quadra, exemplos):
+    def _write_status(self, auditados, perdidos, por_quadra, exemplos, ignorados):
         """Publica o resultado para o agent expor em /phoenix/status."""
         try:
             self.STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1878,6 +1925,8 @@ class PressToVideoAuditor:
                 "lost": perdidos,
                 "byCourt": por_quadra,
                 "examples": exemplos,
+                "unaudited": sum(ignorados.values()),
+                "unauditedByCourt": ignorados,
                 "lockWindowSeconds": self.LOCK_WINDOW,
             }))
         except Exception as e:
