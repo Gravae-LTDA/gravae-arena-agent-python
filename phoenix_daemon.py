@@ -1497,7 +1497,7 @@ class CameraPhotoWarmup:
     """
 
     STABLE_SECONDS = 60
-    PHOTO_COOLDOWN = 600
+    PHOTO_COOLDOWN = 120           # luz que cai 2x seguidas ainda precisa da foto
     MAX_PHOTOS_PER_DAY = 6
     BOOT_LOOP_COUNT = 3
     BOOT_LOOP_WINDOW = 3600

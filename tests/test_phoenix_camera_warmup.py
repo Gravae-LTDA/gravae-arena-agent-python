@@ -93,6 +93,15 @@ class Warmup(unittest.TestCase):
             self.w.check([monitor()], now=T0 + 3600 + i * 60)
         self.assertEqual(len(self.cam.photos), 2)
 
+    def test_dois_reinicios_seguidos_ganham_foto_cada(self):
+        # Smash, 29/12/2026: reinicio 1 min depois de uma foto ficava sem a nova.
+        self.w.check([monitor()], now=T0)
+        for boot in (T0 + 45, T0 + 345):
+            for t in range(15, 300, 60):
+                self.cam.uptime = t
+                self.w.check([monitor()], now=boot + t)
+        self.assertEqual(len(self.cam.photos), 3)
+
     def test_espera_a_camera_estabilizar(self):
         self.cam.uptime = 20
         self.w.check([monitor()], now=T0)
