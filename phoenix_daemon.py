@@ -1533,9 +1533,22 @@ class PressToVideoAuditor:
 
     # ---------- fontes ----------
     def _press_log(self):
-        for p in glob.glob("/home/*/Documents/*/logs/button_presses_details.txt"):
-            return Path(p)
-        return None
+        """O log em uso. Pi reinstalada tem duas pastas (Gravae e Replayme): vale
+        a que foi escrita por ultimo, nao a primeira do glob."""
+        def mtime(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0
+        logs = glob.glob("/home/*/Documents/*/logs/button_presses_details.txt")
+        return Path(max(logs, key=mtime)) if logs else None
+
+    def _daemon_files(self):
+        """button-daemon.py candidatos, primeiro o da pasta do log em uso."""
+        achados = glob.glob("/home/*/Documents/*/button-daemon.py")
+        log_path = self._press_log()
+        ativo = str(log_path.parent.parent / "button-daemon.py") if log_path else None
+        return sorted(achados, key=lambda p: p != ativo)
 
     def _label_to_mids(self):
         """Mapa 'rotulo do botao' -> LISTA de mids, lido do BTN_TRIGGERS.
@@ -1545,7 +1558,7 @@ class PressToVideoAuditor:
         registrarem evento — se um falhar e o outro nao, e' perda.
         """
         mapping = {}
-        for p in glob.glob("/home/*/Documents/*/button-daemon.py"):
+        for p in self._daemon_files():
             try:
                 txt = Path(p).read_text(errors="replace")
             except Exception:
@@ -1561,19 +1574,26 @@ class PressToVideoAuditor:
           ('http://.../motion/<ke>/<mid>?...', 'Quadra 1')
           {'url': "http://.../motion/<ke>/<mid>?...", 'label': "quadra 1"}
           ("http://.../motion/" + GROUP_KEY + "/<mid>?...", "quadra01_camera01")
+          {'urls': ["http://.../<mid1>?...", "http://.../<mid2>?..."], 'label': "Campo 1"}
 
         Ate' a 1.19.1 so' o primeiro era lido. Nos outros o mapa saia vazio e TODO
         aperto era pulado calado: no Tenis Clube Paulista a quadra 1 ficou sem
         gravar e o status dizia audited=0, lost=0 (30/12/2026).
         """
         mapping = {}
-        for mid, _aspas, label in re.findall(
-            r"""/motion/[^/\n]+/([\w-]+)\?(?:[^'\n]*'|[^"\n]*")\s*,\s*"""
-            r"""(?:['"]\w+['"]\s*:\s*)?(['"])((?:(?!\2)[^\n])+)\2(?!\s*:)""", txt
+        sem_rotulo = []  # urls de uma lista: o rotulo vem depois, valendo para todas
+        for m in re.finditer(
+            r"""(?P<a>['"])[^'"\n]*/motion/[^/\n]+/(?P<mid>[\w-]+)\?(?:(?!(?P=a))[^\n])*(?P=a)"""
+            r"""(?:\s*,\s*(?:['"]\w+['"]\s*:\s*)?(?P<q>['"])(?P<rotulo>(?:(?!(?P=q))[^\n/])+)(?P=q)(?!\s*:))?"""
+            r"""|['"]label['"]\s*:\s*(?P<q2>['"])(?P<label>(?:(?!(?P=q2))[^\n])+)(?P=q2)""", txt
         ):
-            alvos = mapping.setdefault(label.strip(), [])
-            if mid not in alvos:
-                alvos.append(mid)
+            if m["mid"] and not m["rotulo"]:
+                sem_rotulo.append(m["mid"])
+                continue
+            mids = [m["mid"]] if m["mid"] else sem_rotulo
+            alvos = mapping.setdefault((m["rotulo"] or m["label"]).strip(), []) if mids else []
+            alvos.extend(x for x in dict.fromkeys(mids) if x not in alvos)
+            sem_rotulo = []
         return mapping
 
     @staticmethod
@@ -1593,6 +1613,11 @@ class PressToVideoAuditor:
                 return []
             mids.extend(m for m in label2mids[parte.strip()] if m not in mids)
         return mids
+
+    def _monitores(self):
+        """mids do Shinobi: daemon que monta a URL em funcao loga o proprio mid."""
+        out = self._mysql("SELECT mid FROM Monitors;") or ""
+        return {l.strip() for l in out.splitlines() if l.strip()}
 
     def _recent_presses(self, since):
         """[(datetime, label)] do log do daemon, a partir de `since`."""
@@ -1811,7 +1836,7 @@ class PressToVideoAuditor:
         if not presses:
             return False
 
-        label2mids = self._label_to_mids()
+        label2mids = {**{mid: [mid] for mid in self._monitores()}, **self._label_to_mids()}
         eventos = self._events_since(janela_inicio - timedelta(seconds=self.LOCK_WINDOW))
         if eventos is None:
             log.debug("[press-audit] sem acesso ao banco do Shinobi; pulando")

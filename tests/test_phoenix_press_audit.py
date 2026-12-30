@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock
 
 SOURCE = Path(__file__).resolve().parents[1] / 'phoenix_daemon.py'
@@ -119,6 +120,36 @@ class PressAudit(unittest.TestCase):
         for nome, txt in casos.items():
             with self.subTest(nome):
                 self.assertEqual(self.A._parse_triggers(txt), {'q1_c1': ['q1_c1']})
+
+    def test_lista_de_cameras_com_um_rotulo_so(self):
+        txt = """19: {'urls': [
+            "http://127.0.0.1:8080/K/motion/Ke/campo01_camera01?data={plug:Quadra1}",
+            "http://127.0.0.1:8080/K/motion/Ke/campo01_camera02?data={plug:Quadra1}",
+        ], 'label': "Campo 1 (cam1+cam2)"},
+        26: {'url': "http://127.0.0.1:8080/K/motion/Ke/campo02_camera01?data={plug:Quadra1}", 'label': "Campo 2"},
+        label = cfg['label']"""
+        self.assertEqual(self.A._parse_triggers(txt), {
+            'Campo 1 (cam1+cam2)': ['campo01_camera01', 'campo01_camera02'], 'Campo 2': ['campo02_camera01']})
+
+    def test_rotulo_que_ja_e_o_mid(self):
+        t = self.now - timedelta(minutes=10)
+        self.presses = [(t, 'padel01_camera01')]
+        self.a._monitores = lambda: {'padel01_camera01'}
+        self.assertTrue(self.a.check())
+        self.assertEqual(self.status()['lost'], 1)
+
+    def test_duas_pastas_usa_a_do_log_em_uso(self):
+        for pasta, idade in (('Gravae', 86400), ('Replayme', 0)):
+            d = Path(self.tmp) / pasta / 'logs'
+            d.mkdir(parents=True)
+            (d / 'button_presses_details.txt').write_text('')
+            os.utime(d / 'button_presses_details.txt', (1e9 - idade, 1e9 - idade))
+            (d.parent / 'button-daemon.py').write_text('')
+        real = glob.glob
+        achar = lambda p: sorted(real(p.replace('/home/*/Documents', self.tmp)))
+        with mock.patch.object(glob, 'glob', achar):
+            self.assertIn('/Replayme/', str(self.a._press_log()))
+            self.assertIn('/Replayme/', self.a._daemon_files()[0])
 
     def test_botao_sem_rotulo_nao_inventa_um(self):
         self.assertEqual(self.A._parse_triggers("5: {'url': 'http://h/K/motion/Ke/q1_c1?data={}', 'gpio': 5},"), {})
