@@ -387,7 +387,11 @@ class DeviceRuntime:
                 "-progress", "pipe:1", "-protocol_whitelist", "file,crypto,data",
                 "-fflags", "+igndts", "-i", source,
                 "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
-                "-t", str(duration), "-rw_timeout", "5000000", "-f", "flv",
+                # Sem "-t": com câmera Dahua (1º pacote sem PTS) e RTT alto o ffmpeg às vezes
+                # conclui que o tempo acabou ("No more output streams to write to, finishing")
+                # e sai com código 0 em 1–7 s. A duração já é cumprida pelo RetryingPublisher
+                # e pelo deadline do reap_publishers.
+                "-rw_timeout", "5000000", "-f", "flv",
                 destination.rstrip("/") + "/" + key,
             ]
             process = RetryingPublisher(argv, [destination, key, source],
