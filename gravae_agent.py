@@ -32,7 +32,7 @@ from urllib.parse import urlparse, parse_qs
 import urllib.request
 
 PORT = 8888
-VERSION = "4.4.2"
+VERSION = "4.4.4"
 
 # PM2: sempre usar o home canonico do root. Rodar pm2 sem PM2_HOME (ou via `sudo pm2`
 # com HOME diferente) spawna God daemon duplicado (Bug6). Pinar root + este home.
@@ -4444,6 +4444,15 @@ def get_phoenix_status():
                 status["pressAudit"] = json.load(f)
     except Exception as e:
         print(f"Failed to read press audit status: {e}")
+
+    # Botao disparando sozinho ou preso (ButtonHealthWatcher do Phoenix >= 1.21.0).
+    try:
+        _bh = "/var/log/gravae/button_health.json"
+        if os.path.exists(_bh):
+            with open(_bh) as f:
+                status["buttonHealth"] = json.load(f)
+    except Exception as e:
+        print(f"Failed to read button health status: {e}")
 
     if os.path.exists(PHOENIX_LOG_PATH):
         try:

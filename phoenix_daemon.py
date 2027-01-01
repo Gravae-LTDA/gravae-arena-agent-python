@@ -38,7 +38,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 # === Configuration ===
-VERSION = "1.19.1"
+VERSION = "1.21.0"
 LOG_DIR = Path("/var/log/gravae")
 LOG_FILE = LOG_DIR / "phoenix.log"
 ALERT_DB = LOG_DIR / "alerts.db"
@@ -1471,6 +1471,207 @@ class EmptyCutWatchdog:
         if len(self.seen) > 5000:
             self.seen = set(list(self.seen)[-1000:])
         return acted
+
+# === Button Health ===
+class ButtonHealthWatcher:
+    """Botao com defeito eletrico, que nenhum outro check enxerga.
+
+    phantom: o mesmo botao dispara em 18+ horas diferentes dentro de 24 h. E' curto
+      intermitente, nao jogo: a Arena Premium gerou ~110 videos por dia, de madrugada
+      inclusive, por 14+ dias sem alerta (#5339, 01/01/2027). Contar apertos nao
+      serve: arena cheia passa de 200 por dia num botao so', em poucas horas. Em 250
+      botoes reais (14 dias) o maior normal foi 16 horas; o Premium, todas.
+    held: o botao era usado e o pino esta' fechado (LOW) ha' 24 h sem nenhum aperto:
+      a quadra nao grava (ArenaColiseum quadra 2, desde 29/12/2026).
+
+    Pino LOW sozinho NAO e' defeito: ha' botao com a fiacao invertida, que fica LOW
+    em repouso e funciona (Beach Sand Club, Copacabana). Quem registra aperto com o
+    pino ja' LOW e' marcado como invertido e sai da regra `held`.
+    """
+
+    STATE_FILE = LOG_DIR / "button_health.state"
+    STATUS_FILE = LOG_DIR / "button_health.json"  # lido pelo agent -> /phoenix/status
+    PHANTOM_HOURS = 18        # horas distintas com aperto em 24 h
+    PHANTOM_CLEAR_HOURS = 14  # so' encerra abaixo disto (nao fica abrindo e fechando)
+    HELD_SECONDS = 24 * 3600
+    INVERTED_PRESSES = 3      # apertos com o pino ja' LOW = fiacao invertida
+    LOW_MARGIN = 60           # LOW ha' mais que isto antes do aperto (descarta o proprio aperto)
+    REALERT_SECONDS = 24 * 3600
+    JOURNAL_SECONDS = 120     # o daemon repete o aviso de LOW a cada ~20 s
+    MAX_GAP = 1800            # sem checagem por mais que isto: LOW recomeca a contar
+    FMT = "%Y-%m-%d %H:%M:%S"
+
+    _PRESS_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+-\s+(?:GPIO\s*(\d+)\s+-\s+)?(.+?)\s*$")
+    _LOW_RE = re.compile(r"\[ALERT\]\s+(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+)?(.+?)\s+\(GPIO\s*(\d+)\)\s+stuck LOW")
+
+    # ---------- fontes ----------
+    def _read_presses(self):
+        """[(datetime, gpio ou None, rotulo)] do fim do log do button-daemon em uso."""
+        logs = []
+        for p in glob.glob("/home/*/Documents/*/logs/button_presses_details.txt"):
+            try:
+                logs.append((os.path.getmtime(p), p))
+            except OSError:
+                continue
+        if not logs:
+            return []
+        try:
+            with open(max(logs)[1], "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 256 * 1024))
+                chunk = f.read().decode("utf-8", errors="replace")
+        except OSError as e:
+            log.debug(f"[button-health] erro lendo log de apertos: {e}")
+            return []
+        out = []
+        for line in chunk.splitlines():
+            m = self._PRESS_RE.match(line.replace("\x00", "").strip())
+            if not m:
+                continue
+            try:
+                out.append((datetime.strptime(m.group(1), self.FMT), m.group(2), m.group(3)))
+            except ValueError:
+                continue
+        return sorted(out, key=lambda x: x[0])
+
+    def _low_now(self):
+        """{rotulo: gpio} dos pinos LOW agora, ou None se nao deu para ler."""
+        try:
+            r = subprocess.run(
+                ["journalctl", "-u", "gravae-buttons", "--since", f"-{self.JOURNAL_SECONDS}s",
+                 "-o", "cat", "--no-pager"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        except Exception as e:
+            log.debug(f"[button-health] journal: {e}")
+            return None
+        if r.returncode != 0:
+            return None
+        return {m.group(1): m.group(2)
+                for m in self._LOW_RE.finditer(r.stdout.decode("utf-8", errors="replace"))}
+
+    # ---------- estado ----------
+    def _load(self):
+        try:
+            st = json.loads(self.STATE_FILE.read_text())
+            return st if isinstance(st, dict) else {}
+        except Exception:
+            return {}
+
+    def _write(self, path, obj):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(obj))
+            os.replace(tmp, path)
+        except Exception as e:
+            log.debug(f"[button-health] falha ao gravar {path}: {e}")
+
+    # ---------- regras ----------
+    def check(self, now=None):
+        now = now or datetime.now()
+        agora = now.strftime(self.FMT)
+        presses = [p for p in self._read_presses() if p[0] <= now + timedelta(seconds=120)]
+        low = self._low_now()
+        st = self._load()
+        botoes = st.get("buttons") or {}
+        ultima = self._parse(st.get("checkedAt"))
+        # Pi desligada, Phoenix parado ou relogio que voltou: nao da' para dizer
+        # que o pino ficou LOW no intervalo.
+        if ultima and not 0 <= (now - ultima).total_seconds() <= self.MAX_GAP:
+            for b in botoes.values():
+                b.pop("lowSince", None)
+
+        por_botao = {}
+        for ts, gpio, label in presses:
+            rec = por_botao.setdefault(label, {"gpio": None, "ts": []})
+            rec["gpio"] = gpio or rec["gpio"]
+            rec["ts"].append(ts)
+
+        # Botao de duas cameras: o aviso de LOW traz so' o primeiro rotulo e o log de
+        # apertos traz todos juntos. O GPIO diz que e' o mesmo botao.
+        por_gpio = {r["gpio"]: lbl for lbl, r in por_botao.items() if r["gpio"]}
+        if low:
+            low = {(lbl if lbl in por_botao else por_gpio.get(g, lbl)): g for lbl, g in low.items()}
+
+        phantom, held = [], []
+        for label in set(por_botao) | set(botoes) | set(low or {}):
+            b = botoes.setdefault(label, {})
+            rec = por_botao.get(label) or {"gpio": None, "ts": []}
+            b["gpio"] = rec["gpio"] or (low or {}).get(label) or b.get("gpio")
+            self._track_low(b, rec["ts"], low, label, now, ultima)
+
+            dia = [t for t in rec["ts"] if t > now - timedelta(hours=24)]
+            # a janela pega um pedaco da hora de ontem e outro da de hoje: no maximo 24
+            horas = min(24, len({(t.date(), t.hour) for t in dia}))
+            limite = self.PHANTOM_CLEAR_HOURS if b.get("phantomSince") else self.PHANTOM_HOURS
+            if horas >= limite:
+                b.setdefault("phantomSince", agora)
+                phantom.append({"button": label, "gpio": b["gpio"], "since": b["phantomSince"],
+                                "presses24h": len(dia), "hours24h": horas})
+            else:
+                b.pop("phantomSince", None)
+                b.pop("phantomAlert", None)
+
+            desde = self._parse(b.get("lowSince"))
+            ultimo = rec["ts"][-1] if rec["ts"] else None
+            if desde and ultimo:  # entrada que nunca teve aperto nao tem botao ligado
+                parado = (now - max(desde, ultimo)).total_seconds()
+                if parado >= self.HELD_SECONDS and b.get("pressesWhileLow", 0) < self.INVERTED_PRESSES:
+                    held.append({"button": label, "gpio": b["gpio"], "since": b["lowSince"],
+                                 "lastPress": ultimo.strftime(self.FMT)})
+                    continue
+            b.pop("heldAlert", None)
+
+        for p in phantom:
+            self._alert(botoes[p["button"]], "phantomAlert", now, "phantom_button",
+                        f"Botao {p['button']} (GPIO{p['gpio']}) disparando sozinho: "
+                        f"{p['presses24h']} apertos em {p['hours24h']} horas diferentes nas ultimas 24 h", p)
+        for h in held:
+            self._alert(botoes[h["button"]], "heldAlert", now, "button_held",
+                        f"Botao {h['button']} (GPIO{h['gpio']}) preso em contato fechado, "
+                        f"sem aperto desde {h['lastPress']}", h)
+
+        # botao que sumiu do log e nao esta' LOW nao precisa de estado
+        botoes = {k: v for k, v in botoes.items() if k in por_botao or v.get("lowSince")}
+        self._write(self.STATE_FILE, {"checkedAt": agora, "buttons": botoes})
+        self._write(self.STATUS_FILE, {
+            "checkedAt": now.astimezone().isoformat(), "phantom": phantom, "held": held})
+        return bool(phantom or held)
+
+    def _track_low(self, b, apertos, low, label, now, ultima):
+        """Mantem lowSince e conta os apertos dados com o pino ja' LOW."""
+        if low is None:
+            return
+        desde = self._parse(b.get("lowSince"))
+        if desde and ultima:
+            b["pressesWhileLow"] = b.get("pressesWhileLow", 0) + sum(
+                1 for t in apertos
+                if ultima < t <= now and (t - desde).total_seconds() >= self.LOW_MARGIN)
+        if label in low:
+            b.setdefault("lowSince", now.strftime(self.FMT))
+            b.pop("highSince", None)
+            return
+        b.pop("lowSince", None)
+        # So' um dia inteiro em HIGH apaga a marca de invertido: logo apos um
+        # reinicio o daemon leva ~20 s para avisar o LOW e pareceria consertado.
+        alto = self._parse(b.setdefault("highSince", now.strftime(self.FMT)))
+        if alto and (now - alto).total_seconds() >= self.HELD_SECONDS:
+            b.pop("pressesWhileLow", None)
+
+    def _alert(self, b, chave, now, tipo, msg, detalhes):
+        anterior = self._parse(b.get(chave))
+        if anterior and 0 <= (now - anterior).total_seconds() < self.REALERT_SECONDS:
+            return
+        b[chave] = now.strftime(self.FMT)
+        log.warning(f"[button-health] {msg}")
+        alerts.add(tipo, "warning", msg, detalhes)
+
+    def _parse(self, s):
+        try:
+            return datetime.strptime(s, self.FMT) if s else None
+        except (TypeError, ValueError):
+            return None
+
 
 # === Press-to-Video Auditor ===
 class PressToVideoAuditor:
@@ -3329,6 +3530,7 @@ class PhoenixDaemon:
         self.shinobi_watcher = None  # Lazy loaded to save memory
         self.shinobi_epipe_detector = ShinobiCrashLoopDetector(self.service_guardian)
         self.press_auditor = PressToVideoAuditor()
+        self.button_health = ButtonHealthWatcher()
         self.empty_cut_watchdog = EmptyCutWatchdog()
 
         # Setup signal handlers
@@ -3558,6 +3760,11 @@ class PhoenixDaemon:
                         self.press_auditor.check()
                     except Exception as e:
                         log.debug(f"Press audit error: {e}")
+                    # Botao disparando sozinho ou preso (le o mesmo log de apertos)
+                    try:
+                        self.button_health.check()
+                    except Exception as e:
+                        log.debug(f"Button health error: {e}")
                     last_press_audit = now
 
                 # Resource check (every 5 minutes)
